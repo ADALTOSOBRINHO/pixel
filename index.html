@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mural de Pixels</title>
+<style>
+  :root { --fundo:#d9dde6; --barra:#1f2a44; --texto:#fff; }
+  * { box-sizing:border-box; margin:0 }
+  html,body { height:100%; overflow:hidden; font-family:system-ui,sans-serif; background:var(--fundo) }
+  body { display:flex; flex-direction:column }
+  #area { flex:1; position:relative; overflow:hidden; touch-action:none; cursor:crosshair }
+  #tela { position:absolute; left:0; top:0; transform-origin:0 0; image-rendering:pixelated; background:#fff }
+  #mira { position:absolute; display:none; pointer-events:none; outline:2px solid #000; box-shadow:0 0 0 4px #fff }
+  footer { display:flex; gap:12px; align-items:center; flex-wrap:wrap; justify-content:center; padding:12px; background:var(--barra); color:var(--texto) }
+  input { width:56px; height:40px; border:0; background:none }
+  button { padding:10px 22px; border:0; border-radius:6px; font-size:1rem; font-weight:700; background:#ffd23f; color:#1f2a44 }
+  button:disabled { opacity:.5 }
+</style>
+</head>
+<body>
+<div id="area"><canvas id="tela" width="1000" height="1000"></canvas><div id="mira"></div></div>
+<footer>
+  <input type="color" id="cor" value="#e63946" aria-label="Cor">
+  <button id="pintar" disabled>Pintar</button>
+  <span id="status">Conectando…</span>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// TROQUE pelos dados do seu projeto Supabase
+const URL_PROJETO = "https://SEU-PROJETO.supabase.co";
+const CHAVE_PUBLICA = "SUA-CHAVE-PUBLICAVEL";
+
+const db = supabase.createClient(URL_PROJETO, CHAVE_PUBLICA);
+const $ = id => document.getElementById(id);
+const area = $("area"), tela = $("tela"), ctx = tela.getContext("2d");
+ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 1000, 1000);
+
+let zoom = Math.min(area.clientWidth, area.clientHeight) / 1000;
+let ox = (area.clientWidth - 1000 * zoom) / 2, oy = 0;
+let alvo = null, livreEm = 0, pronto = false, fila = null;
+
+const ponto = (x, y, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, 1, 1); };
+
+function desenhar() {
+  tela.style.transform = `translate(${ox}px,${oy}px) scale(${zoom})`;
+  if (!alvo) return;
+  Object.assign($("mira").style, { display: "block",
+    left: ox + alvo.x * zoom + "px", top: oy + alvo.y * zoom + "px",
+    width: zoom + "px", height: zoom + "px" });
+}
+function ampliar(fator, cx, cy) {
+  const novo = Math.min(40, Math.max(0.2, zoom * fator));
+  ox = cx - (cx - ox) * novo / zoom;
+  oy = cy - (cy - oy) * novo / zoom;
+  zoom = novo; desenhar();
+}
+const pos = e => { const r = area.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+
+area.addEventListener("wheel", e => {
+  e.preventDefault(); const p = pos(e);
+  ampliar(e.deltaY < 0 ? 1.25 : 0.8, p.x, p.y);
+}, { passive: false });
+
+const dedos = new Map(); let andou = 0;
+area.onpointerdown = e => { if (!dedos.size) andou = 0; area.setPointerCapture(e.pointerId); dedos.set(e.pointerId, pos(e)); };
+area.onpointermove = e => {
+  const antes = dedos.get(e.pointerId); if (!antes) return;
+  const agora = pos(e), outro = [...dedos].find(([id]) => id !== e.pointerId)?.[1];
+  dedos.set(e.pointerId, agora);
+  andou += Math.hypot(agora.x - antes.x, agora.y - antes.y);
+  if (outro) {
+    andou = 99;
+    const d1 = Math.hypot(antes.x - outro.x, antes.y - outro.y);
+    const d2 = Math.hypot(agora.x - outro.x, agora.y - outro.y);
+    if (d1) ampliar(d2 / d1, (agora.x + outro.x) / 2, (agora.y + outro.y) / 2);
+  } else { ox += agora.x - antes.x; oy += agora.y - antes.y; desenhar(); }
+};
+area.onpointerup = e => {
+  dedos.delete(e.pointerId);
+  if (andou > 6 || dedos.size) return;
+  const p = pos(e), x = Math.floor((p.x - ox) / zoom), y = Math.floor((p.y - oy) / zoom);
+  if (x < 0 || y < 0 || x > 999 || y > 999) return;
+  alvo = { x, y };
+  if (zoom < 8) ampliar(12 / zoom, p.x, p.y); else desenhar();
+};
+area.onpointercancel = e => dedos.delete(e.pointerId);
+
+async function carregar() {
+  fila = [];
+  const { data, error } = await db.rpc("get_canvas");
+  if (error) { $("status").textContent = "Erro ao carregar. Recarregue a página."; return; }
+  for (let i = 0; i < data.length; i += 11) {
+    const n = parseInt(data.slice(i, i + 5), 16);
+    ponto(n % 1000, Math.floor(n / 1000), "#" + data.slice(i + 5, i + 11));
+  }
+  fila.forEach(p => ponto(p.x, p.y, p.color));
+  fila = null; pronto = true;
+}
+
+async function iniciar() {
+  const { data } = await db.auth.getSession();
+  if (!data.session) {
+    const { error } = await db.auth.signInAnonymously();
+    if (error) { $("status").textContent = "Não foi possível entrar: " + error.message; return; }
+  }
+  db.channel("mural")
+    .on("postgres_changes", { event: "*", schema: "public", table: "pixels" }, ({ new: p }) => {
+      if (p.x === undefined) return;
+      ponto(p.x, p.y, p.color);
+      fila?.push(p);
+    })
+    .subscribe(s => { if (s === "SUBSCRIBED") carregar(); });
+}
+
+$("pintar").onclick = async () => {
+  const { x, y } = alvo, c = $("cor").value;
+  $("pintar").disabled = true;
+  const { data: espera, error } = await db.rpc("paint", { px: x, py: y, pcolor: c });
+  if (error) return alert("Não foi possível pintar: " + error.message);
+  if (espera === 0) ponto(x, y, c);
+  livreEm = Date.now() + (espera || 60) * 1000;
+};
+
+setInterval(() => {
+  const s = Math.ceil((livreEm - Date.now()) / 1000);
+  $("pintar").disabled = !pronto || !alvo || s > 0;
+  if (!pronto) return;
+  $("status").textContent = s > 0 ? `Próximo pixel em ${s}s`
+    : alvo ? `Pintar em (${alvo.x}, ${alvo.y})` : "Toque em um pixel para escolher";
+}, 300);
+
+desenhar();
+iniciar();
+</script>
+</body>
+</html>
